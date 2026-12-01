@@ -1,0 +1,12 @@
+Package: debian-release-upgrade
+Version: 0.2.1
+Architecture: all
+Maintainer: Local package maintainer <root@localhost>
+Depends: apt (>= 1.8), dpkg, python3 (>= 3.7), ca-certificates
+Recommends: distro-info-data, sudo
+Suggests: isenkram-cli, i2c-tools
+Section: admin
+Priority: optional
+Description: Interactive upgrades to the next stable Debian release
+ Detects newer stable releases, backs up APT sources, proposes the next
+ adjacent release and resumes interrupted package upgrades.

@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Interaktiver, schrittweiser Releasewechsel für Debian und Raspberry Pi OS."""
+import argparse
+import csv
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+from functools import lru_cache
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+APT = Path("/etc/apt")
+STATE = Path("/var/lib/debian-release-upgrade")
+ACTIVE = STATE / "active"
+CODE = r"[a-z][a-z0-9-]*"
+
+
+def fields(text):
+    return dict(line.split("=", 1) for line in text.splitlines()
+                if "=" in line and not line.startswith("#"))
+
+
+def installed():
+    info = fields(Path("/etc/os-release").read_text())
+    info = {k: v.strip('"\'') for k, v in info.items()}
+    if info.get("ID") not in ("debian", "raspbian") or not info.get("VERSION_ID", "").isdigit():
+        raise ValueError("Ein installiertes stabiles Debian oder Raspberry Pi OS wird benötigt.")
+    code = info.get("VERSION_CODENAME", "")
+    if not re.fullmatch(CODE, code):
+        raise ValueError("Installierter Release-Codename fehlt.")
+    return int(info["VERSION_ID"]), code
+
+
+def release(suite):
+    with urlopen("https://deb.debian.org/debian/dists/" + suite + "/Release", timeout=15) as stream:
+        data = stream.read(8192).decode("utf-8")
+    headers = dict(re.findall(r"^(Origin|Version|Codename|Suite): (.+)$", data, re.M))
+    if headers.get("Origin") != "Debian" or headers.get("Suite") != suite:
+        raise ValueError("Unerwartete Release-Metadaten für " + suite)
+    code = headers["Codename"]
+    if not re.fullmatch(CODE, code):
+        raise ValueError("Ungültiger Codename.")
+    return int(headers["Version"].split(".")[0]), code
+
+
+def next_release(number, latest):
+    major, code = latest
+    if number >= major:
+        return None
+    if number + 1 == major:
+        return code
+    index = Path("/usr/share/distro-info/debian.csv")
+    def successor(lines):
+        for row in csv.DictReader(lines):
+            if row["version"].split(".")[0] == str(number + 1) and re.fullmatch(CODE, row["series"]):
+                return row["series"]
+        return None
+
+    if index.exists():
+        code = successor(index.read_text().splitlines())
+        if code:
+            return code
+    # Minimal images need not have Debian's distro-info-data package installed.
+    url = "https://salsa.debian.org/debian/distro-info-data/-/raw/main/debian.csv"
+    with urlopen(url, timeout=15) as stream:
+        code = successor(stream.read(512 * 1024).decode().splitlines())
+    if not code:
+        raise ValueError("Keine bestätigte unmittelbar nächste Debian-Version gefunden.")
+    return code
+
+
+def supported(uri, mirrors):
+    p = urlsplit(uri)
+    host = p.hostname or ""
+    if p.scheme not in ("https", "http", "ftp", "mirror+https", "mirror+http"):
+        return False
+    if host in mirrors:
+        return True
+    path = p.path.rstrip("/")
+    if host == "archive.debian.org":
+        return path in ("/debian", "/debian-security")
+    if host == "security.debian.org":
+        return path in ("", "/debian-security")
+    if host in ("deb.debian.org", "ftp.debian.org") or re.fullmatch(r"ftp\.[a-z]{2}\.debian\.org", host):
+        return path in ("/debian", "/debian-security")
+    return (host in ("archive.raspberrypi.com", "archive.raspberrypi.org") and path == "/debian"
+            or host in ("raspbian.raspberrypi.com", "raspbian.raspberrypi.org",
+                        "archive.raspbian.org", "mirrordirector.raspbian.org") and path == "/raspbian")
+
+
+def suite_name(suite, old, target):
+    for base in (old, "stable", "oldstable", "oldoldstable"):
+        if suite == base:
+            return target
+        for suffix in ("-updates", "-security", "/updates"):
+            if suite == base + suffix:
+                if suffix in ("/updates", "-security"):
+                    suffix = "/updates" if target in ("buster", "stretch", "jessie") else "-security"
+                return target + suffix
+    return None
+
+
+def convert(name, text, old, target, mirrors):
+    """Preserve APT options and comments. Return new text, binary base count and exclusions."""
+    notes = []
+    count = 0
+
+    def map_suite(s):
+        v = suite_name(s, old, target)
+        if not v:
+            notes.append("Suite " + s)
+        return v
+
+    if name.endswith(".list"):
+        lines = []
+        for line in text.splitlines(keepends=True):
+            if not line.strip() or line.lstrip().startswith("#"):
+                lines.append(line)
+                continue
+            m = re.fullmatch(r"(\s*(deb(?:-src)?)\s+(?:\[[^\]]+\]\s+)?)(\S+)(\s+)(\S+)([^\n]*)(\n?)", line)
+            if not m:
+                if re.match(r"\s*deb(?:-src)?\s+cdrom:", line):
+                    notes.append("Installationsmedium")
+                    lines.append("# " + line)
+                    continue
+                raise ValueError("Unlesbarer APT-Eintrag in " + name)
+            uri = m[3]
+            known = supported(uri, mirrors)
+            s = map_suite(m[5]) if known else None
+            if not known:
+                notes.append("Quelle " + (urlsplit(uri).hostname or uri.split(":")[0]))
+            if s:
+                count += int(m[2] == "deb" and s == target)
+                lines.append(m[1] + uri + m[4] + s + m[6] + m[7])
+            else:
+                lines.append("# " + line)
+        return "".join(lines), count, notes
+
+    chunks = re.split(r"(\n[ \t]*\n)", text)
+    for i in range(0, len(chunks), 2):
+        chunk = chunks[i]
+        # Deb822 ignores whole comment lines, including inside continued fields.
+        clean = "\n".join(l for l in chunk.splitlines() if not l.startswith("#"))
+        if not clean.strip():
+            continue
+        def value(key):
+            m = re.search(r"^" + key + r":[ \t]*([^\n]*(?:\n[ \t]+[^\n]*)*)", clean, re.I | re.M)
+            return m[1].split() if m else []
+        if [v.lower() for v in value("Enabled")] == ["no"]:
+            continue
+        uris, suites = value("URIs"), value("Suites")
+        if not uris or not suites or not value("Types"):
+            raise ValueError("Unvollständiger Deb822-Abschnitt in " + name)
+        selected = [u for u in uris if supported(u, mirrors)]
+        notes.extend("Quelle " + (urlsplit(u).hostname or u.split(":")[0]) for u in uris if u not in selected)
+        suites = [s for s in (map_suite(v) for v in suites) if s] if selected else []
+        def replace(key, vals, data):
+            pattern = r"^" + key + r":[^\n]*(?:\n(?:[ \t]+[^\n]*|\#[^\n]*(?=\n[ \t])))*"
+            return re.sub(pattern, lambda _: key + ": " + " ".join(vals), data, flags=re.I | re.M)
+        if suites:
+            count += int("deb" in value("Types") and target in suites)
+            chunk = replace("Suites", suites, chunk)
+            if selected != uris:
+                chunk = replace("URIs", selected, chunk)
+        elif value("Enabled"):
+            chunk = replace("Enabled", ["no"], chunk)
+        else:
+            chunk = "Enabled: no\n" + chunk
+        chunks[i] = chunk
+    return "".join(chunks), count, notes
+
+
+def sources():
+    names = [APT / "sources.list"] + sorted((APT / "sources.list.d").glob("*"))
+    return {str(p.relative_to(APT)): p.read_bytes() for p in names
+            if p.suffix in (".list", ".sources") and p.exists()
+            and re.fullmatch(r"[a-zA-Z0-9._-]+", p.name)}
+
+
+def render(original, old, target, mirrors):
+    files, notes, bases = {}, [], 0
+    for name, raw in original.items():
+        new, count, excluded = convert(name, raw.decode("utf-8"), old, target, mirrors)
+        files[name] = new.encode("utf-8")
+        notes.extend(name + " – " + reason for reason in excluded)
+        bases += count
+    if not bases:
+        raise ValueError("Keine binäre Basisquelle erkannt. Für eigene Debian-Spiegel --mirror-host verwenden.")
+    return files, sorted(set(notes))
+
+
+def atomic(path, data, original=None):
+    fd, temp = tempfile.mkstemp(dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as out:
+            if original:
+                os.fchown(fd, original.st_uid, original.st_gid)
+                os.fchmod(fd, stat.S_IMODE(original.st_mode))
+            out.write(data)
+            out.flush()
+            os.fsync(fd)
+        os.replace(temp, path)
+        directory = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def run(args):
+    print("+", " ".join(str(a) for a in args), flush=True)
+    subprocess.run(args, check=True)
+
+
+def apt_paths():
+    result = subprocess.check_output(["apt-config", "shell", "MAIN", "Dir::Etc::sourcelist/f",
+                                      "PARTS", "Dir::Etc::sourceparts/d"], text=True)
+    config = fields("\n".join(shlex.split(result)))
+    if (Path(config.get("MAIN", "")) != APT / "sources.list"
+            or Path(config.get("PARTS", "")) != APT / "sources.list.d"):
+        raise ValueError("Abweichende APT-Quellpfade. Abbruch vor dem Umschalten.")
+
+
+def prepare(original, old_files, new_files, old, target):
+    with tempfile.TemporaryDirectory(dir=str(STATE)) as tmp:
+        job = Path(tmp) / "job"
+        job.mkdir()
+        with tarfile.open(str(job / "sources-before.tar"), "w") as archive:
+            for name, raw in original.items():
+                path = APT / name
+                if path.is_symlink() or not path.is_file() or path.read_bytes() != raw:
+                    raise ValueError("Quelldatei geändert oder verlinkt: " + name)
+                archive.add(str(path), arcname=name, recursive=False)
+        for label, files in (("current", old_files), ("next", new_files)):
+            root = job / label
+            (root / "sources.list.d").mkdir(parents=True)
+            for name, raw in files.items():
+                (root / name).write_bytes(raw)
+            (root / "sources.list").touch()
+        (job / "plan").write_text(json.dumps([old, target]))
+        (job / "phase").write_text("current")
+        os.rename(str(job), str(ACTIVE))
+
+
+def check_index(apt, codename):
+    """Require a downloaded base package index for the native dpkg architecture."""
+    architecture = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
+    if architecture == "i386" and codename == "trixie":
+        raise ValueError("Debian Trixie unterstützt i386 nicht als natives System.")
+    pattern = "$(CODENAME) $(ARCHITECTURE) $(ORIGIN) $(IDENTIFIER) $(COMPONENT)"
+    indexes = subprocess.check_output(apt + ["indextargets", "--format", pattern], text=True)
+    for origin in ("Debian", "Raspbian"):
+        if (codename + " " + architecture + " " + origin + " Packages main") in indexes.splitlines():
+            return
+    raise ValueError("Kein passender binärer Basisindex für " + codename + " / " + architecture)
+
+
+def execute():
+    old, target = json.loads((ACTIVE / "plan").read_text())
+    phasefile = ACTIVE / "phase"
+    stage = phasefile.read_text()
+    with tarfile.open(str(ACTIVE / "sources-before.tar")) as archive:
+        originals = {m.name: archive.extractfile(m).read() for m in archive.getmembers()}
+    desired = {n: (ACTIVE / "next" / n).read_bytes() for n in originals}
+    def verify():
+        live = sources()
+        if live.keys() != originals.keys():
+            raise ValueError("APT-Dateiliste wurde seit dem Backup geändert.")
+        for n, value in live.items():
+            allowed = (originals[n], desired[n]) if stage == "switch" else (
+                desired[n] if stage in ("minimal", "full", "done") else originals[n],)
+            if value not in allowed or (APT / n).is_symlink():
+                raise ValueError("APT-Datei wurde außerhalb des Updaters geändert: " + n)
+    verify()
+    print("Sicherung:", ACTIVE / "sources-before.tar", flush=True)
+    for step in ("current", "validate", "switch", "minimal", "full", "done"):
+        if step != stage:
+            continue
+        apt = ["apt-get", "-o", "APT::Update::Error-Mode=any"]
+        if step in ("current", "validate"):
+            root = ACTIVE / ("current" if step == "current" else "next")
+            apt += ["-o", "Dir::Etc::sourcelist=" + str(root / "sources.list"),
+                    "-o", "Dir::Etc::sourceparts=" + str(root / "sources.list.d")]
+            run(apt + ["update", "--allow-releaseinfo-change-suite"])
+            check_index(apt, old if step == "current" else target)
+            if step == "current":
+                run(apt + ["dist-upgrade"])
+                following = "validate"
+            else:
+                run(apt + ["-s", "dist-upgrade"])
+                following = "switch"
+        elif step == "switch":
+            verify()
+            for n, raw in desired.items():
+                path = APT / n
+                if path.read_bytes() != raw:
+                    atomic(path, raw, path.stat())
+            following = "minimal"
+        elif step == "minimal":
+            run(apt + ["update"])
+            run(apt + ["-o", "APT::Get::Upgrade-Allow-New=false", "upgrade"])
+            following = "full"
+        elif step == "full":
+            run(apt + ["dist-upgrade"])
+            if installed()[1] != target:
+                raise ValueError("Zielversion nicht erreicht. APT-Prioritäten und base-files prüfen.")
+            atomic(STATE / "last-completed", json.dumps([target, boot_id()]).encode())
+            following = "done"
+        else:
+            dest = Path(tempfile.mkdtemp(prefix=old + "-" + target + "-", dir=str(STATE)))
+            os.replace(ACTIVE, dest)
+            print("Upgrade abgeschlossen. Bitte neu starten. Sicherung:", dest / "sources-before.tar")
+            return
+        atomic(phasefile, following.encode())
+        stage = following
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def hw_text(path):
+    try:
+        # Some USB strings contain control characters. Keep terminal output printable.
+        return "".join(c if c.isprintable() else " " for c in path.read_text(errors="replace").strip())
+    except OSError:
+        return ""
+
+
+def driver_name(path):
+    try:
+        return Path(os.readlink(path / "driver")).name
+    except OSError:
+        return ""
+
+
+def tool_output(args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            text=True, errors="replace", env=dict(os.environ, LC_ALL="C"))
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def hardware_devices(sysbus, devdir):
+    """Yield (bus, path, printable label, driver, modalias, PCI/USB ID) using sysfs."""
+    udev = shutil.which("udevadm")
+    for bus in ("pci", "usb", "i2c"):
+        for path in sorted((sysbus / bus / "devices").glob("*")):
+            if not path.is_dir():  # unplugged while enumerating
+                continue
+            hardware_id = ""
+            if bus == "pci":
+                vendor = hw_text(path / "vendor")
+                device = hw_text(path / "device")
+                hardware_id = vendor[2:] + ":" + device[2:]
+                props = fields(tool_output([udev, "info", "-q", "property", "-p", str(path)])) if udev else {}
+                label = props.get("ID_MODEL_FROM_DATABASE", "PCI-Gerät")
+            elif bus == "usb":
+                if ":" in path.name:
+                    label = hw_text(path / "interface") or "USB-Schnittstelle"
+                else:
+                    hardware_id = hw_text(path / "idVendor") + ":" + hw_text(path / "idProduct")
+                    label = hw_text(path / "product") or "USB-Gerät"
+            elif re.fullmatch(r"i2c-\d+", path.name):
+                node = devdir / path.name
+                if node.exists():
+                    access = "zugänglich" if os.access(node, os.R_OK | os.W_OK) else "Zugriff eingeschränkt"
+                else:
+                    access = "kein Geräteknoten"
+                yield bus, path, hw_text(path / "name") + " (" + str(node) + ", " + access + ")", "", "", ""
+                continue
+            else:
+                label = hw_text(path / "name") or "I²C-Gerät"
+            yield bus, path, label, driver_name(path), hw_text(path / "modalias"), hardware_id
+
+
+@lru_cache(maxsize=256)
+def package_status(package):
+    policy = tool_output(["apt-cache", "policy", package])
+    candidate = re.search(r"^\s*Candidate: (\S+)", policy, re.M)
+    installed_match = re.search(r"^\s*Installed: (\S+)", policy, re.M)
+    return (candidate[1] if candidate and candidate[1] != "(none)" else "",
+            bool(installed_match and installed_match[1] != "(none)"))
+
+
+# isenkram also identifies applications and full hardware suites. Only offer a
+# known standalone driver/firmware package that its modalias lookup matched.
+BASE_PACKAGES = {
+    "firmware-amd-graphics", "firmware-atheros", "firmware-brcm80211",
+    "firmware-intel-graphics", "firmware-intel-sound", "firmware-iwlwifi",
+    "firmware-libertas", "firmware-mediatek", "firmware-realtek",
+    "firmware-zd1211", "r8168-dkms",
+}
+
+
+def base_package(bus, hardware_id, alias, pi5, lookup):
+    """Return one identified base driver or firmware package, or None if ambiguous."""
+    if bus == "pci" and hardware_id == "1e60:2864" and pi5:
+        return "hailort-pcie-driver"
+    if lookup and alias and not alias.startswith("-"):
+        matched = BASE_PACKAGES.intersection(tool_output([lookup, alias]).splitlines())
+        if len(matched) == 1:
+            return matched.pop()
+    return None
+
+
+def show_hardware(probe=None):
+    sysbus = Path("/sys/bus")
+    if not sysbus.is_dir():
+        raise ValueError("Für die Hardwareprüfung wird Linux mit eingebundenem sysfs benötigt.")
+    pi5 = hw_text(Path("/sys/firmware/devicetree/base/model")).startswith("Raspberry Pi 5")
+    lookup = shutil.which("isenkram-lookup")
+    modprobe = shutil.which("modprobe", path=os.defpath + ":/sbin:/usr/sbin")
+    offers = set()
+    for bus, path, label, driver, alias, hardware_id in hardware_devices(sysbus, Path("/dev")):
+        print(bus.upper(), path.name, label, hardware_id)
+        if bus == "i2c" and path.name.startswith("i2c-"):
+            continue
+        if driver:
+            print("  Treiber:", driver)
+            continue
+        print("  Kein Treiber gebunden.")
+        if alias and modprobe and not alias.startswith("-"):
+            modules = tool_output([modprobe, "--resolve-alias", alias]).splitlines()
+            if modules:
+                print("  Lokal passende Kernelmodule:", ", ".join(modules))
+        package = base_package(bus, hardware_id, alias, pi5, lookup)
+        if not package:
+            print("  Kein Basispaket eindeutig zugeordnet.")
+            continue
+        candidate, present = package_status(package)
+        if present:
+            print("  Basispaket bereits installiert:", package)
+        elif candidate:
+            print("  Basispaket:", package)
+            offers.add(package)
+        else:
+            print("  Kein APT-Kandidat für", package)
+    if not lookup:
+        print("Weitere gerätespezifische Paketzuordnungen sind mit isenkram-cli verfügbar.")
+    if probe is not None:
+        node = Path("/dev/i2c-" + str(probe))
+        if not node.exists():
+            raise ValueError("Buszugang fehlt: " + str(node))
+        scanner = shutil.which("i2cdetect", path=os.defpath + ":/sbin:/usr/sbin")
+        if not scanner:
+            raise ValueError("Für eine aktive Adressabfrage wird i2c-tools benötigt.")
+        if not sys.stdin.isatty():
+            raise ValueError("Aktive I²C-Abfragen benötigen ein Terminal zur Bestätigung.")
+        # i2cdetect asks before probing. Never use -y or force access to claimed devices.
+        prefix = [] if os.access(node, os.R_OK | os.W_OK) else ["sudo"]
+        run(prefix + [scanner, str(probe)])
+    for package in sorted(offers):
+        args = ["apt-get", "install", "--no-install-recommends", "--no-install-suggests", package]
+        if not sys.stdin.isatty():
+            print("Installationsbefehl: sudo", " ".join(args))
+        elif input(package + " installieren? [j/N] ").strip().lower() in ("j", "ja"):
+            run(([] if os.geteuid() == 0 else ["sudo"]) + args)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="nur Release und Upgradeplan anzeigen")
+    mode.add_argument("--resume", action="store_true", help="unterbrochenen Schritt fortsetzen")
+    parser.add_argument("--mirror-host", action="append", default=[], help="eigenen Debian-Spiegel berücksichtigen")
+    mode.add_argument("--check-hardware", action="store_true", help="PCI-, USB- und I²C-Geräte und Treiberangebote anzeigen")
+    parser.add_argument("--probe-i2c", type=int, metavar="BUS", help="mit --check-hardware einen I²C-Bus aktiv abfragen")
+    args = parser.parse_args()
+    if args.probe_i2c is not None and (not args.check_hardware or args.probe_i2c < 0):
+        parser.error("--probe-i2c benötigt --check-hardware und eine nichtnegative Busnummer")
+    if args.check_hardware:
+        show_hardware(args.probe_i2c)
+        return
+    if args.resume and os.geteuid() != 0:
+        raise ValueError("Fortsetzen mit sudo debian-release-upgrade --resume.")
+    if not args.resume:
+        number, old = installed()
+        latest = release("stable")
+        target = next_release(number, latest)
+        print("Installiert:", old, "| Debian Stable:", latest[1], flush=True)
+        if target is None:
+            print("Kein neueres stabiles Release verfügbar.")
+            return
+        apt_paths()
+        original = sources()
+        new_files, notes = render(original, old, target, args.mirror_host)
+        old_files, _ = render(original, old, old, args.mirror_host)
+        print("Nächster Schritt:", old, "→", target)
+        if number + 1 < latest[0]:
+            print("Zwischenversion erforderlich. Weitere Schritte erst nach Neustart erneut aufrufen.")
+        print("Release Notes: https://www.debian.org/releases/" + target + "/releasenotes")
+        for note in notes:
+            print("Wird deaktiviert:", note)
+        if any(b"raspberrypi." in v or b"raspbian." in v for v in original.values()):
+            print("Raspberry Pi OS empfiehlt ein frisches Image. In-place-Wechsel ist herstellerseitig nicht unterstützt.")
+        if args.check:
+            return
+        if not sys.stdin.isatty():
+            raise ValueError("Für den Versionswechsel wird ein interaktives Terminal benötigt.")
+        if os.geteuid() != 0:
+            # Recompute the plan with root's APT configuration before asking for consent.
+            os.execvp("sudo", ["sudo", "--", os.path.realpath(__file__)] + sys.argv[1:])
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.resume:
+            if not ACTIVE.is_dir():
+                raise ValueError("Kein unterbrochenes Upgrade vorhanden.")
+            print("Fortsetzen:", " → ".join(json.loads((ACTIVE / "plan").read_text())))
+        else:
+            if ACTIVE.exists():
+                raise ValueError("Ein Upgrade ist offen. Bitte --resume verwenden.")
+            last = STATE / "last-completed"
+            if last.exists() and json.loads(last.read_text()) == [old, boot_id()]:
+                raise ValueError("Zwischenversion installiert. Vor dem nächsten Schritt bitte neu starten.")
+            if input("Release " + target + " jetzt installieren? [j/N] ").strip().lower() not in ("j", "ja"):
+                print("Abgebrochen.")
+                return
+            audit = subprocess.check_output(["dpkg", "--audit"], text=True)
+            if audit.strip():
+                raise ValueError("dpkg meldet unvollständige Pakete:\n" + audit)
+            prepare(original, old_files, new_files, old, target)
+        execute()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, EOFError, KeyboardInterrupt) as exc:
+        print("Abbruch:", exc, file=sys.stderr)
+        sys.exit(1)
