@@ -1,41 +1,61 @@
 # debian-release-upgrade
 
-Interaktiver Releasewechsel für Debian Stable, einschließlich APT-Quellen von Raspberry Pi OS. Der Befehl vergleicht das installierte System mit Debians veröffentlichtem Stable-Release. Bei mehreren ausstehenden Hauptversionen ermittelt er den unmittelbaren Nachfolger aus Debians distro-info-data. Vor jedem einzelnen Wechsel fragt er nach. Die Standardantwort ist Nein.
+An interactive command-line tool for upgrading Debian Stable one major release at a time. It checks which stable release Debian has published, identifies the next upgrade for the installed system and asks for confirmation before changing any packages. If several releases are pending, run the tool again after each upgrade and reboot.
+
+## Install
+
+Download the Debian package from [GitHub Releases](https://github.com/nevtag/debian-release-upgrade/releases/latest), then install it from the download directory.
+
+```sh
+sudo apt install ./debian-release-upgrade_0.2.2_all.deb
+```
+
+## Check and upgrade
 
 ```sh
 debian-release-upgrade --check
 sudo debian-release-upgrade
+```
+
+The check reads the local APT sources and queries Debian release metadata over HTTPS. Review the [release notes](https://www.debian.org/releases/stable/releasenotes) and your system backup before confirming an upgrade. Pressing Enter at the confirmation prompt declines the upgrade.
+
+The tool updates packages for the current release, fetches the target release indexes, checks the package index for the native architecture and simulates the full upgrade. It then switches the APT sources and performs a minimal upgrade followed by the full upgrade. APT and dpkg may ask additional questions during these steps.
+
+## Package sources and recovery
+
+The updater reads both traditional `.list` files and Deb822 `.sources` files under `/etc/apt`. It preserves components and options for recognized Debian and Raspberry Pi repositories. The plan identifies third-party repositories and additional suites such as backports that will be disabled. Use `--mirror-host HOSTNAME` for a custom Debian mirror that serves the required suites. Archived releases require reachable package indexes that APT accepts.
+
+Before the first package operation, the updater saves the original source files to `/var/lib/debian-release-upgrade/active/sources-before.tar`. It prints the final archive path when the upgrade finishes. Use `tar -tf PATH` to inspect the archive. Restoring installed packages and user data requires a separate system backup.
+
+To continue an interrupted upgrade, run:
+
+```sh
 sudo debian-release-upgrade --resume
 ```
 
-Der Prüfmodus benötigt Lesezugriff auf die Quellen und Internetzugang. Beim Upgrade werden zunächst die Pakete der installierten Version aktualisiert. Anschließend lädt APT die Indizes des Ziels, der Updater prüft den Paketindex der nativen Architektur und simuliert das vollständige Upgrade. Danach stellt er die Quellen um und führt das minimale und das vollständige Upgrade durch. APT und dpkg dürfen Rückfragen stellen. Nach erfolgreichem Abschluss neu starten und das Programm für einen weiteren Versionssprung erneut aufrufen.
+If dpkg reports an interrupted package configuration, follow its diagnostic first. The updater records the current step and detects external changes to source files during recovery.
 
-## Hardware und Treiber
+## Hardware and drivers
 
-`debian-release-upgrade --check-hardware` erfasst PCI/PCIe, USB-Geräte und ihre Schnittstellen sowie I²C-Adapter und registrierte Clients aus sysfs. Es zeigt gebundene Treiber und fragt für ungebundene Geräte lokal passende Kernelmodule ab. Pro ungebundenem Gerät bietet der Befehl höchstens ein Basispaket aus dem lokalen APT-Index an. Auf einem Pi 5 mit Hailo-8/8L ist das `hailort-pcie-driver`. Das optionale Werkzeug `isenkram-lookup` liefert weitere Zuordnungen anhand der Gerätekennung. Ein Angebot erscheint nur bei eindeutig bekanntem Treiber- oder Firmwarepaket. APT löst dessen Pflichtabhängigkeiten auf. Empfehlungen und Vorschläge sind für diesen Installationsbefehl deaktiviert.
+```sh
+debian-release-upgrade --check-hardware
+```
 
-Die Prüfung funktioniert ohne Internetzugang oder Root-Rechte. Im Terminal kann man jedes Paketangebot bestätigen. Bei umgeleiteter Eingabe gibt der Befehl die Installationsbefehle aus. Eine Treiberbindung belegt die Erkennung durch den Kernel. Für den Nachweis der Gerätefunktion ist ein Funktionstest nötig.
+The hardware check reads PCI/PCIe devices, USB devices and interfaces, and I²C adapters and registered clients from sysfs. It reports bound drivers and looks up matching local kernel modules for unbound devices. When it can identify a single base driver or firmware package in the local APT index, it offers to install that package with required dependencies. The optional `isenkram-lookup` tool provides additional device mappings.
 
-I²C-Geräte können angeschlossen sein, ohne beim Kernel registriert zu sein. `--check-hardware --probe-i2c BUS` startet auf einem ausdrücklich gewählten Adapter `i2cdetect` mit dessen Bestätigungsfrage. Voraussetzung sind `i2c-tools` und der Geräteknoten `/dev/i2c-BUS`. Aktive Abfragen können Geräte stören. Eine antwortende Adresse allein verrät weder das Modell noch den passenden Treiber.
+The inventory works offline without root access. In an interactive terminal, each installation requires confirmation. With redirected input, the tool prints the installation command. A bound driver shows that the kernel recognizes a device. Testing the device itself requires a functional check.
 
-## Paketquellen und Wiederaufnahme
+For an active I²C address scan, use `--check-hardware --probe-i2c BUS`. This requires `i2c-tools` and the corresponding `/dev/i2c-BUS` device node. Active probes can disturb devices on the bus, so `i2cdetect` asks for confirmation. A responding address alone cannot identify the device model or its driver.
 
-Der Updater verarbeitet klassische `.list`-Dateien und Deb822-`.sources`. Er übernimmt unterstützte Debian- und Raspberry-Pi-Spiegel, Komponenten und Quelloptionen. Eigene Debian-Spiegel können mit `--mirror-host HOSTNAME` angegeben werden. Fremdquellen und Zusatz-Suites wie Backports werden beim Wechsel deaktiviert und im Plan aufgeführt. Die Freigabe eines Spiegelhosts setzt voraus, dass er die entsprechenden Debian-Suites tatsächlich anbietet. Ein archiviertes Release benötigt weiterhin erreichbare, von APT akzeptierte Paketquellen.
+## Requirements and build
 
-Die ursprünglichen Quellen liegen vor dem ersten Paketvorgang in `/var/lib/debian-release-upgrade/active/sources-before.tar`. Nach Abschluss zeigt das Programm den dauerhaften Sicherungspfad an. Mit `tar -tf DATEI` lässt sich der Inhalt ansehen. Das Archiv sichert die Paketquellen. Für eine Wiederherstellung des Betriebssystems samt Paketen und Daten braucht man ein Systembackup.
+The updater requires Python 3.7 or later, APT, dpkg and the standard APT source paths. Package holds, pinning and application-specific migrations may require manual intervention. For Raspberry Pi OS, [the vendor recommends a fresh image for major upgrades](https://www.raspberrypi.com/news/trixie-the-new-version-of-raspberry-pi-os/).
 
-Nach einer Unterbrechung denselben Vorgang mit `sudo debian-release-upgrade --resume` fortsetzen. Bei einer von dpkg gemeldeten unterbrochenen Konfiguration zuerst dessen Diagnose bearbeiten. Der Updater behält seinen letzten Schritt und erkennt nachträgliche Änderungen an den Quellen. Ein Neustart trennt zwei erfolgreiche Versionssprünge.
-
-## Einsatzbereich
-
-Vorausgesetzt sind Python 3.7 oder neuer, APT, dpkg und die üblichen Quellpfade unter `/etc/apt`. Die Erkennung verwendet öffentliche Debian-Metadaten über HTTPS. APT prüft die Archive nach den Einstellungen des Systems. Paket-Pinning, gehaltene Pakete und produktspezifische Migrationen benötigen bei Konflikten die Entscheidung des Administrators. Vor einem realen Upgrade die Release Notes und das Systembackup prüfen. Für Raspberry Pi OS empfiehlt der Hersteller beim Hauptversionswechsel ein frisches Image.
-
-## Bauen und installieren
+To run the tests and build a package on Debian:
 
 ```sh
 make test
 make package
-sudo apt install ./dist/debian-release-upgrade_0.2.1_all.deb
 ```
 
-[Debian Release Notes](https://www.debian.org/releases/stable/releasenotes) · [Raspberry Pi OS](https://www.raspberrypi.com/news/trixie-the-new-version-of-raspberry-pi-os/)
+The resulting `.deb` is written to `dist/`.

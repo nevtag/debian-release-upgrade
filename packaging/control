@@ -1,5 +1,5 @@
 Package: debian-release-upgrade
-Version: 0.2.1
+Version: 0.2.2
 Architecture: all
 Maintainer: Local package maintainer <root@localhost>
 Depends: apt (>= 1.8), dpkg, python3 (>= 3.7), ca-certificates
