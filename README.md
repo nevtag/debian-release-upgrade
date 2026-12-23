@@ -7,7 +7,7 @@ An interactive command-line tool for upgrading Debian Stable one major release a
 Download the Debian package from [GitHub Releases](https://github.com/nevtag/debian-release-upgrade/releases/latest), then install it from the download directory.
 
 ```sh
-sudo apt install ./debian-release-upgrade_0.2.2_all.deb
+sudo apt install ./debian-release-upgrade_0.2.3_all.deb
 ```
 
 ## Check and upgrade
@@ -20,6 +20,14 @@ sudo debian-release-upgrade
 The check reads the local APT sources and queries Debian release metadata over HTTPS. Review the [release notes](https://www.debian.org/releases/stable/releasenotes) and your system backup before confirming an upgrade. Pressing Enter at the confirmation prompt declines the upgrade.
 
 The tool updates packages for the current release, fetches the target release indexes, checks the package index for the native architecture and simulates the full upgrade. It then switches the APT sources and performs a minimal upgrade followed by the full upgrade. APT and dpkg may ask additional questions during these steps.
+
+### Time synchronization
+
+The tool checks the local clock before looking up releases and after each completed upgrade, including a resumed upgrade. **After rebooting, run `debian-release-upgrade --check` again.** The check also runs when the system is already on the latest release.
+
+The report uses `timedatectl show` to distinguish a missing or inactive NTP service from an active service still waiting for synchronization. If no service is detected, check whether your chosen time service (for example, `systemd-timesyncd` or `chrony`) is installed and enabled. A clock can still appear synchronized immediately after the service disappears.
+
+The check reports when `timedatectl` cannot provide the status. It does not measure clock drift, change services, install packages or block the upgrade.
 
 ## Package sources and recovery
 

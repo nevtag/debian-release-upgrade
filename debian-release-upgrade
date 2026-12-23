@@ -322,6 +322,8 @@ def execute():
             dest = Path(tempfile.mkdtemp(prefix=old + "-" + target + "-", dir=str(STATE)))
             os.replace(ACTIVE, dest)
             print("Upgrade abgeschlossen. Bitte neu starten. Sicherung:", dest / "sources-before.tar")
+            check_time_sync()
+            print("Nach dem Neustart die Zeitsynchronisation erneut prüfen: debian-release-upgrade --check")
             return
         atomic(phasefile, following.encode())
         stage = following
@@ -346,10 +348,37 @@ def driver_name(path):
         return ""
 
 
-def tool_output(args):
+def tool_output(args, timeout=None):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, errors="replace", env=dict(os.environ, LC_ALL="C"))
+                            text=True, errors="replace", env=dict(os.environ, LC_ALL="C"), timeout=timeout)
     return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def check_time_sync():
+    """Report local NTP and kernel clock status without blocking the upgrade on a failed check."""
+    try:
+        status = fields(tool_output(
+            ["timedatectl", "show", "-p", "CanNTP", "-p", "NTP", "-p", "NTPSynchronized"], timeout=5))
+    except (OSError, subprocess.TimeoutExpired):
+        status = {}
+    if any(status.get(key) not in ("yes", "no") for key in ("CanNTP", "NTP", "NTPSynchronized")):
+        print("Hinweis: Zeitsynchronisation mit timedatectl nicht prüfbar. Zeitdienst separat prüfen.")
+        return
+
+    # The kernel can still report a synchronized clock after a time service disappears.
+    if status["CanNTP"] == "no":
+        service = "kein NTP-Dienst von timedatectl erkannt"
+    elif status["NTP"] == "no":
+        service = "NTP-Dienst inaktiv"
+    else:
+        service = "NTP-Dienst aktiv"
+    synced = status["NTPSynchronized"] == "yes"
+    clock = "synchronisiert" if synced else "nicht synchronisiert"
+    print(f"Zeitsynchronisation: {service}, Systemuhr {clock}.")
+    if status["CanNTP"] == "no" or status["NTP"] == "no":
+        print("Warnung: Zeitdienst und dessen Aktivierung prüfen, z. B. systemd-timesyncd oder chrony.")
+    elif not synced:
+        print("Warnung: Ersten Zeitabgleich abwarten. Bleibt er aus, die Zeitquelle prüfen.")
 
 
 def hardware_devices(sysbus, devdir):
@@ -472,7 +501,7 @@ def show_hardware(probe=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="nur Release und Upgradeplan anzeigen")
+    mode.add_argument("--check", action="store_true", help="Zeitsynchronisation, Release und Upgradeplan anzeigen")
     mode.add_argument("--resume", action="store_true", help="unterbrochenen Schritt fortsetzen")
     parser.add_argument("--mirror-host", action="append", default=[], help="eigenen Debian-Spiegel berücksichtigen")
     mode.add_argument("--check-hardware", action="store_true", help="PCI-, USB- und I²C-Geräte und Treiberangebote anzeigen")
@@ -487,6 +516,7 @@ def main():
         raise ValueError("Fortsetzen mit sudo debian-release-upgrade --resume.")
     if not args.resume:
         number, old = installed()
+        check_time_sync()
         latest = release("stable")
         target = next_release(number, latest)
         print("Installiert:", old, "| Debian Stable:", latest[1], flush=True)

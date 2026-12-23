@@ -18,6 +18,7 @@ loader.exec_module(u)
 class Sources(unittest.TestCase):
     def test_declined_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            check_time = stack.enter_context(patch.object(u, "check_time_sync"))
             stack.enter_context(patch.object(u, "STATE", Path(tmp)))
             stack.enter_context(patch.object(u, "ACTIVE", Path(tmp) / "active"))
             stack.enter_context(patch.object(u, "installed", return_value=(12, "bookworm")))
@@ -31,6 +32,7 @@ class Sources(unittest.TestCase):
             ask = stack.enter_context(patch("builtins.input", return_value=""))
             prepare = stack.enter_context(patch.object(u, "prepare"))
             u.main()
+            check_time.assert_called_once_with()
             self.assertIn("trixie", ask.call_args.args[0])
             prepare.assert_not_called()
 
@@ -83,6 +85,7 @@ class Sources(unittest.TestCase):
             stack.enter_context(patch.object(u, "check_index"))
             stack.enter_context(patch.object(u, "installed", return_value=(13, "trixie")))
             stack.enter_context(patch.object(u, "boot_id", return_value="boot"))
+            check_time = stack.enter_context(patch.object(u, "check_time_sync"))
             with patch.object(u, "run", side_effect=interrupt), self.assertRaises(subprocess.CalledProcessError):
                 u.execute()
             self.assertEqual((u.ACTIVE / "phase").read_text(), "minimal")
@@ -90,12 +93,66 @@ class Sources(unittest.TestCase):
             path.write_bytes(b"# external edit\n")
             with self.assertRaises(ValueError):
                 u.execute()
+            check_time.assert_not_called()
             path.write_bytes(desired["sources.list"])
-            with patch.object(u, "run") as run:
+            output = io.StringIO()
+            with patch.object(u, "run") as run, contextlib.redirect_stdout(output):
                 u.execute()
+            check_time.assert_called_once_with()
+            self.assertIn("debian-release-upgrade --check", output.getvalue())
             self.assertEqual(sum("dist-upgrade" in c.args[0] for c in run.call_args_list), 1)
             with tarfile.open(next(state.glob("bookworm-trixie-*/sources-before.tar"))) as archive:
                 self.assertEqual(archive.extractfile("sources.list").read(), before)
+
+
+class TimeSync(unittest.TestCase):
+    def test_check_current_release_without_time_service(self):
+        output = io.StringIO()
+        missing = "CanNTP=no\nNTP=no\nNTPSynchronized=no\n"
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(u.sys, "argv", ["debian-release-upgrade", "--check"]))
+            stack.enter_context(patch.object(u, "installed", return_value=(13, "trixie")))
+            stack.enter_context(patch.object(u, "release", return_value=(13, "trixie")))
+            stack.enter_context(contextlib.redirect_stdout(output))
+            result = subprocess.CompletedProcess([], 0, stdout=missing)
+            command = stack.enter_context(patch.object(subprocess, "run", return_value=result))
+            u.main()
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(command.call_args.args[0], [
+            "timedatectl", "show", "-p", "CanNTP", "-p", "NTP", "-p", "NTPSynchronized"])
+        self.assertGreater(command.call_args.kwargs["timeout"], 0)
+        self.assertIn("Warnung", output.getvalue())
+        self.assertIn("kein NTP-Dienst", output.getvalue())
+        self.assertIn("Systemuhr nicht synchronisiert", output.getvalue())
+        self.assertIn("Kein neueres stabiles Release", output.getvalue())
+
+    def test_service_and_clock_are_independent(self):
+        for available, active, synced, service, warning in [
+            ("yes", "yes", "yes", "NTP-Dienst aktiv", False),
+            ("yes", "yes", "no", "NTP-Dienst aktiv", True),
+            ("yes", "no", "no", "NTP-Dienst inaktiv", True),
+            ("no", "no", "yes", "kein NTP-Dienst", True),
+        ]:
+            with self.subTest(service=service, synced=synced):
+                data = f"NTPSynchronized={synced}\nCanNTP={available}\nNTP={active}\n"
+                output = io.StringIO()
+                with patch.object(u, "tool_output", return_value=data), contextlib.redirect_stdout(output):
+                    u.check_time_sync()
+                self.assertIn(service, output.getvalue())
+                clock = "synchronisiert" if synced == "yes" else "nicht synchronisiert"
+                self.assertIn("Systemuhr " + clock, output.getvalue())
+                self.assertEqual("Warnung" in output.getvalue(), warning)
+
+    def test_unavailable_status_is_informational(self):
+        for result in (FileNotFoundError(), subprocess.TimeoutExpired("timedatectl", 5),
+                       subprocess.CompletedProcess([], 1, stdout=""),
+                       subprocess.CompletedProcess([], 0, stdout="NTP=yes\n"),
+                       subprocess.CompletedProcess([], 0, stdout="CanNTP=yes\nNTP=yes\nNTPSynchronized=?")):
+            with self.subTest(result=result), contextlib.redirect_stdout(io.StringIO()) as output:
+                with patch.object(subprocess, "run", side_effect=[result]):
+                    u.check_time_sync()
+                self.assertIn("nicht prüfbar", output.getvalue())
+                self.assertNotIn("Systemuhr synchronisiert", output.getvalue())
 
 
 class Hardware(unittest.TestCase):
